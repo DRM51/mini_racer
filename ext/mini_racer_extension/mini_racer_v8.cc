@@ -1063,17 +1063,28 @@ void InspectorClient::runMessageLoopOnPause(int)
             request_termination(&st, NON_WATCHDOG_TERMINATION);
             break;
         }
-        // a batch at a time, with the checks below after every batch, so
-        // steady traffic can't hold off max_pause, quit or a stop
-        constexpr size_t kPauseBatch = 64;
-        size_t ran = inspector_drain(in, kPauseBatch);
+        // one command at a time, with the checks below after each: steady
+        // traffic can't hold off max_pause or quit, and once a stop ends an
+        // expression no frame evaluation queued behind it runs in this pause
+        // (after one with a timeout, V8 runs the next)
+        size_t ran = inspector_drain(in, 1);
+        // Context#stop or dispose ends the pause, and the paused script with
+        // it. A debugger expression the stop ended took V8's termination with
+        // it, and resumed without one the script ran on past its pause, so
+        // the termination is asked for again. (Not session->resume(true): V8
+        // resumes an instrumentation pause, before a script runs, without
+        // looking at terminate-on-resume.) Looked at before quit_pause, so a
+        // stop wins over a resume the command just run may have been.
+        if (st.terminate_requested.load() || v8_context_quitting(st.ruby_context)) {
+            st.isolate->TerminateExecution();
+            break;
+        }
         if (in.quit_pause)
             break;
         if (in.disconnect_pending) // the frontend left; its pause is over
             break;
-        // Context#stop, dispose or a vanished frontend end the pause; V8
-        // then resumes and the pending termination, if any, takes over
-        if (st.terminate_requested.load() || v8_context_quitting(st.ruby_context) || !in.session)
+        // a vanished frontend ends the pause; V8 resumes
+        if (!in.session)
             break;
         if (!ran)
             mri::wait(*in.target, 100);

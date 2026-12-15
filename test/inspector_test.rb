@@ -511,6 +511,113 @@ class MiniRacerInspectorTest < Minitest::Test
     assert_equal 2, ctx.eval("1 + 1")
   end
 
+  # Context#stop while a debugger expression runs at a pause ends the paused
+  # script as well. The expression ended terminated and V8 dropped the
+  # termination with it; the pause loop then left the pause on the stop, and
+  # the script ran on to its end.
+  def test_stop_during_an_expression_at_a_pause_ends_the_paused_script
+    ctx = new_context(inspector: "stop-expr")
+    client = attach_like_devtools("stop-expr")
+    th =
+      Thread.new { ctx.eval("var ran = 'no'; debugger; ran = 'yes'; 'ran on'") }
+    frame = client.wait_event("Debugger.paused")["callFrames"].first
+    client.send_text(
+      JSON.generate(
+        id: 900,
+        method: "Debugger.evaluateOnCallFrame",
+        params: {
+          callFrameId: frame["callFrameId"],
+          expression: "for (;;) {}"
+        }
+      )
+    )
+    sleep 0.2 # the expression is running
+    ctx.stop
+    client.wait_message(900)
+    assert_raises(MiniRacer::ScriptTerminatedError) { th.value }
+    assert_equal "no", ctx.eval("ran")
+  end
+
+  # A frame evaluation queued behind the one a stop ended doesn't run in that
+  # pause. With a timeout on the expressions, as a console sends them, V8 runs
+  # the next queued one after a terminated one: the pause loop asks after each.
+  def test_stop_runs_no_frame_evaluation_queued_behind_the_one_it_ended
+    ctx = new_context(inspector: "stop-queued")
+    marks = []
+    ctx.attach("mark", ->(name) { marks << name })
+    client = attach_like_devtools("stop-queued")
+    th =
+      Thread.new do
+        ctx.eval("var second = 'no'; debugger; 'ran on'")
+      rescue MiniRacer::Error => e
+        e
+      end
+    frame = client.wait_event("Debugger.paused")["callFrames"].first
+    on_frame = ->(id, expression) do
+      JSON.generate(
+        id: id,
+        method: "Debugger.evaluateOnCallFrame",
+        params: {
+          callFrameId: frame["callFrameId"],
+          expression: expression,
+          timeout: 60_000
+        }
+      )
+    end
+    client.send_texts(
+      on_frame.(901, "for (;;) {}"),
+      on_frame.(902, "mark('second'); second = 'yes'")
+    )
+    sleep 0.2 # the first expression is running
+    ctx.stop
+    assert_equal "Execution was terminated",
+                 client.wait_message(901).dig("error", "message")
+    assert_equal -32_000, client.wait_message(902).dig("error", "code")
+    assert_kind_of MiniRacer::ScriptTerminatedError, th.value
+    assert_empty marks
+    assert_equal "no", ctx.eval("second")
+  end
+
+  # V8 resumes an instrumentation pause (before a script runs) without looking
+  # at terminate-on-resume: a stop during an expression there still ends the
+  # script.
+  def test_stop_during_an_expression_at_an_instrumentation_pause_ends_the_script
+    ctx = new_context(inspector: "stop-instrumentation")
+    client = attach_like_devtools("stop-instrumentation")
+    ctx.eval("var ran = 0")
+    reply =
+      client.command(
+        "Debugger.setInstrumentationBreakpoint",
+        instrumentation: "beforeScriptExecution"
+      )
+    breakpoint = reply["breakpointId"]
+    th =
+      Thread.new do
+        ctx.eval("ran = 1")
+      rescue MiniRacer::Error => e
+        e
+      end
+    pause = client.wait_event("Debugger.paused")
+    assert_equal "instrumentation", pause["reason"]
+    client.send_text(
+      JSON.generate(
+        id: 905,
+        method: "Debugger.evaluateOnCallFrame",
+        params: {
+          callFrameId: pause["callFrames"].first["callFrameId"],
+          expression: "for (;;) {}"
+        }
+      )
+    )
+    sleep 0.2 # the expression is running
+    ctx.stop
+    assert_equal "Execution was terminated",
+                 client.wait_message(905).dig("error", "message")
+    assert_kind_of MiniRacer::ScriptTerminatedError, th.value
+    client.command("Debugger.removeBreakpoint", breakpointId: breakpoint)
+    assert_equal 0, ctx.eval("ran")
+  end
+
   def test_disconnect_while_paused_resumes
     ctx = new_context(inspector: "disconnect")
     client = attach_like_devtools("disconnect")
@@ -892,10 +999,15 @@ class MiniRacerInspectorTest < Minitest::Test
     # both answer, and the eval returns
     replies = [20, 21].map { |id| client.wait_message(id, timeout: 8) }
     assert_equal [20, 21], replies.map { _1["id"] }
-    # the first is terminated by max_pause; V8 refuses the second (-32603),
-    # with no result: it never ran
+    # the first is terminated by max_pause, which ends the pause before the
+    # second is taken: V8 refuses it (-32000), with no result: it never ran
     assert_equal "Execution was terminated", replies[0].dig("error", "message"), replies[0]
-    assert_equal [-32603, "Internal error"], [replies[1].dig("error", "code"), replies[1].dig("error", "message")], replies[1]
+    assert_equal [-32_000, "Can only perform operation while paused."],
+                 [
+                   replies[1].dig("error", "code"),
+                   replies[1].dig("error", "message")
+                 ],
+                 replies[1]
     assert_nil replies[1]["result"]
     assert th.join(8), "the eval never returned: a nested command ran unwatched"
     assert_equal 2, ctx.eval("1 + 1")
@@ -909,9 +1021,9 @@ class MiniRacerInspectorTest < Minitest::Test
     # A nested evaluation runs JavaScript in the pause for 500 ms: the rest,
     # sent in the same write, are all queued by the time it returns, and the
     # interrupts their wakes asked for are spent inside it (they do nothing
-    # while paused). The batch then runs the resume and 62 more (64 in all);
-    # the other 38 are still queued when the pause ends, with no interrupt
-    # left to bring them.
+    # while paused). The pause loop then runs the resume, one command at a
+    # time with its checks after each, and the 100 behind it are still
+    # queued when the pause ends, with no interrupt left to bring them.
     nested = JSON.generate(id: 998, method: "Debugger.evaluateOnCallFrame",
                            params: { callFrameId: frame, expression: "for (const t = Date.now(); Date.now() - t < 500;); 1" })
     commands = Array.new(100) { |i| JSON.generate(id: 1000 + i, method: "Runtime.evaluate", params: { expression: i.to_s }) }
@@ -921,12 +1033,12 @@ class MiniRacerInspectorTest < Minitest::Test
     # answered while the resumed script runs, not after its 2 s
     assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 1.5
     # and the case was the one meant: V8 says it resumed once the pause loop
-    # returns, so the 38 answered after that were the ones left queued (1099,
+    # returns, so the 99 answered after that were the ones left queued (1099,
     # the last, was taken by wait_response)
     seen = client.events
     resumed = seen.index { |e| e["method"] == "Debugger.resumed" }
     refute_nil resumed
-    assert_equal (1062..1098).to_a, seen[resumed..].filter_map { |e| e["id"] }
+    assert_equal (1000..1098).to_a, seen[resumed..].filter_map { |e| e["id"] }
     assert_equal "done", th.value
   end
 
