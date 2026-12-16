@@ -1039,7 +1039,15 @@ static int v8_watched(Context *c, const uint8_t *p, size_t n,
     if (owns_watchdog && v8_join_watchdog(c) && c->wd.pump_recovery) {
         // Give the callback and the rest of the pump one fresh timeout window.
         // The enclosing pump joins this watchdog, not the nested eval/call.
-        v8_start_watchdog(c, &err);
+        if (!v8_start_watchdog(c, &err) && err) {
+            fprintf(stderr, "mini_racer: watchdog: pthread_create: %s\n", strerror(err));
+            fflush(stderr);
+            // With no watchdog the rest of the pump would run unbounded: it
+            // ends now instead. An ordinary stop, not the watchdog's: a later
+            // nested eval's watchdog cancels only its own when it is joined,
+            // and the pump's cleanup consumes this one.
+            v8_terminate_execution(c->pst);
+        }
     }
     return 0;
 }

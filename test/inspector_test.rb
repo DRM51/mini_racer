@@ -618,6 +618,94 @@ class MiniRacerInspectorTest < Minitest::Test
     assert_equal 0, ctx.eval("ran")
   end
 
+  # A pump's recovery window (a nested eval timed out inside the pump, and
+  # the rest of the pump gets one fresh timeout) under a debugger: a pause
+  # there doesn't count against it, the runaway work after it is still ended,
+  # a stop or max_pause ends it too, and the context works afterwards.
+  def test_pump_recovery_window_under_a_debugger_pause
+    %i[resume stop max_pause].each do |ending|
+      title = "pump-#{ending}"
+      ctx =
+        new_context(
+          inspector: title,
+          timeout: 200,
+          max_pause: ending == :max_pause ? 400 : 60_000
+        )
+      timed_out = false
+      ctx.attach(
+        "nestedEval",
+        proc do
+          begin
+            ctx.eval("while (true) {}")
+          rescue MiniRacer::ScriptTerminatedError
+            timed_out = true
+          end
+          1
+        end
+      )
+      client = attach_like_devtools(title)
+      ctx.eval(<<~JS)
+        globalThis.resumed = false;
+        const i32 = new Int32Array(new SharedArrayBuffer(4));
+        Atomics.waitAsync(i32, 0, 0, 20).value.then(() => {
+          Promise.resolve().then(function loop() { Promise.resolve().then(loop); });
+          nestedEval();
+          debugger;
+          globalThis.resumed = true;
+          while (true) {}
+        });
+      JS
+      nil while MiniRacer::Inspector.events(timeout: 0).any? # this test's alone
+      pump =
+        Thread.new do
+          until timed_out
+            begin
+              ctx.pump_message_loop
+            rescue MiniRacer::Error
+              nil
+            end
+            sleep 0.01
+          end
+        end
+      begin
+        client.wait_event("Debugger.paused", timeout: 10)
+        case ending
+        when :resume
+          sleep 0.5 # paused past timeout: 200
+          client.command("Debugger.resume")
+        when :stop
+          sleep 0.3
+          assert ctx.inspector_state[:paused], "still paused before the stop"
+          ctx.stop
+        end
+        assert pump.join(10), "#{ending}: the pump never ended"
+      ensure
+        if pump.alive?
+          ctx.stop
+          pump.kill
+          pump.join(5) # kill returns before the thread has unwound
+        end
+      end
+      if ending == :max_pause
+        ended =
+          MiniRacer::Inspector
+            .events(timeout: 0)
+            .select { |e| e[:target_id] == ctx.inspector_target_id }
+        assert(
+          ended.any? do |e|
+            e[:event] == :terminated && e[:reason] == :max_pause
+          end,
+          "max_pause ended the pause: #{ended}"
+        )
+      end
+      assert_equal (ending == :resume), ctx.eval("resumed"), ending.to_s
+      assert_equal 2, ctx.eval("1 + 1"), ending.to_s
+      assert_equal 42,
+                   ctx.eval_await("Promise.resolve().then(() => 42)"),
+                   ending.to_s
+    end
+  end
+
   def test_disconnect_while_paused_resumes
     ctx = new_context(inspector: "disconnect")
     client = attach_like_devtools("disconnect")
